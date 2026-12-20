@@ -10,6 +10,7 @@
 #include "../hle.h"
 #include "../settings.h"
 #include "../hle/game.h"
+#include "../jdsp.h"
 #include "../ipc.h"
 
 // ------------------------------------------------------------------ audren: a CPU mixer modeled on
@@ -1169,11 +1170,21 @@ static int switch_output_channels(void) {
     // SMG1 opens AudioOut without creating a renderer. Its JAS mode
     // is selected at boot, before g_out_ch has ever been populated.
     if (strcmp(game_info()->id, "smg1")) return g_out_ch >= 6 ? 6 : 2;
+    // A booted direct stream has already resolved Automatic. Do not
+    // change Nintendo's routing when a next-boot preference is edited.
+    const int active = jdsp_channels();
+    if (active) return active;
     return g_settings.speakers != SPEAKERS_STEREO && endpoint_channels(true) >= 6 ? 6 : 2;
 }
 
 int audio_output_channels(int *device_ch) {
     if (device_ch) *device_ch = g_device_ch;
+    if (!strcmp(game_info()->id, "smg1")) {
+        const int dc = endpoint_channels(false), active = jdsp_channels();
+        if (device_ch) *device_ch = dc;
+        if (active) return active;
+        if (dc && !g_out_ch) return dc >= 6 && g_settings.speakers != SPEAKERS_STEREO ? 6 : 2;
+    }
     return g_out_ch;
 }
 
@@ -1862,7 +1873,7 @@ static void *audout_thread(void *arg) {
         int dev_frames = 0;
         if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(a->stream), &dev, &dev_frames) || dev_frames <= 0)
             dev_frames = 1024;
-        target = 2 * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
+        target = (jdsp_stock_low() ? 1 : 2) * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
     }
     Drain drain = {0};
     while (!a->quit) {
@@ -1873,7 +1884,10 @@ static void *audout_thread(void *arg) {
         if (!size) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); continue; }
         uint64_t frames = size / (2 * ch);
         bool timed = !a->stream;
-        if (a->stream) {
+        if (ch == 6 && a->rate == 48000 && jdsp_shadow(a->played + frames, &a->quit)) {
+            timed = false;
+        } else if (a->stream) {
+            jdsp_stock_meter((const short *)(uintptr_t)data, frames, ch);
             apply_gain(a->stream);
             if (data) SDL_PutAudioStreamData(a->stream, (const void *)(uintptr_t)data, (int)size);
             timed = wait_drain(a->stream, target, (int)(a->rate ? a->rate : 48000) * 2 * (int)ch, &a->quit, &drain, "audout");
