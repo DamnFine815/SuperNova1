@@ -223,15 +223,15 @@ static Page sound(bool in_game) {
                             [] { return g_settings.speakers; }, [](int i) { g_settings.speakers = i; }));
 #if defined(_WIN32) && PROJECT_GAME == 0
     p.rows.push_back(choice("Audio Quality",
-                            "Stock Switch: the unchanged audio of the Switch version, using its original Hagi emulation path. "
-                            "Its additional resampling results in lower audio fidelity than the original Wii version. "
-                            "JDSP48 HQ: improves the original Wii audio with 32-tap interpolation and high-quality 48 kHz output, "
-                            "bypassing Hagi's output resampling while preserving Nintendo's sound character. From the next start on.",
+                            "Stock Switch: the original Switch audio through Hagi, with extra resampling and lower fidelity than on Wii. "
+                            "JDSP48 HQ: improves the original Wii audio with 32-tap interpolation and high-quality 48 kHz output, preserving Nintendo's sound character. "
+                            "Its more direct audio path bypasses Hagi's output resampling and minimizes the extra delay introduced in the Switch version, "
+                            "even with Low Latency Audio off. From the next start on.",
                             {"Stock Switch", "JDSP48 HQ"}, [] { return g_settings.audio_quality; },
                             [](int i) { g_settings.audio_quality = i; }));
     p.rows.push_back(toggle("Low Latency Audio",
-                            "On: removes the extra audio delay introduced in the Switch version, restoring Wii-style synchronization between audio, rumble and graphics with JDSP48 HQ. "
-                            "Stock Switch may retain Hagi's internal delay. Off: standard buffering for compatibility. From the next start on.",
+                            "On: removes the extra audio delay introduced in the Switch version with JDSP48 HQ, restoring Wii-style synchronization between audio, rumble and graphics. "
+                            "Stock Switch may retain Hagi's internal delay. Off: extra buffering for compatibility; JDSP48 HQ still uses its faster audio path. From the next start on.",
                             &g_settings.low_latency_audio));
     if (in_game)
         p.rows.push_back(heading(jdsp_active() ? (jdsp_low_latency() ? "Active: JDSP48 HQ / Low latency" : "Active: JDSP48 HQ / Standard")
