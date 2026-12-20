@@ -234,7 +234,7 @@ static Page sound(bool in_game) {
                             "Stock Switch may retain Hagi's internal delay. Off: standard buffering for compatibility. From the next start on.",
                             &g_settings.low_latency_audio));
     if (in_game)
-        p.rows.push_back(heading(jdsp_active() ? (rt_jdsp_low() ? "Active: JDSP48 HQ / Low latency" : "Active: JDSP48 HQ / Standard")
+        p.rows.push_back(heading(jdsp_active() ? (jdsp_low_latency() ? "Active: JDSP48 HQ / Low latency" : "Active: JDSP48 HQ / Standard")
                                              : (jdsp_stock_low() ? "Active: Stock Switch / Reduced host buffer" : "Active: Stock Switch / Standard")));
 #endif
     return p;

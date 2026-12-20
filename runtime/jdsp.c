@@ -19,8 +19,10 @@ static struct {
     float samples[CAP][4];
     atomic_uint tick, voices, pcm, guards, rear;
     uint64_t issued;
-    bool owns, low, stock_low, stereo_mode;
-    atomic_bool active, movie;
+    bool owns, paced, low, stock_low, stereo_mode;
+    atomic_bool active;
+    atomic_uint video_decoders, movie_outputs;
+    atomic_uint_fast64_t movie_until;
     unsigned period;
     atomic_uint_fast64_t written, read, demand, delivered;
     atomic_uint gaps;
@@ -30,6 +32,8 @@ static struct {
 // Optional, bounded pre-volume counters. No audio recording or file I/O.
 static bool measure;
 static atomic_uint peaks[6], blocks, misses, late, movie_ticks, stereo_rear;
+static atomic_uint movie_peak, movie_pcm_errors;
+static atomic_uint_fast64_t movie_pcm_frames, movie_nonzero_frames, movie_muted_frames;
 // Microsecond histograms are used only by the optional diagnostics.
 // Bucket widths are one microsecond for fill and ten for clock estimates.
 enum { BINS = 5001 };
@@ -87,11 +91,64 @@ void jdsp_stock_meter(const short *s, unsigned frames, unsigned channels) {
     ++blocks;
 }
 
+// The decoder lifetime is authoritative for WebM movies. THP also has an
+// extra guest callback; retain its activity across adjacent idle callbacks.
+// A single idle callback is not the end of a film.
+bool jdsp_movie_source(void) {
+    return jdsp_active() && (atomic_load(&audio.video_decoders) != 0 ||
+           atomic_load(&audio.written) < atomic_load(&audio.movie_until));
+}
+
+void jdsp_movie_video(bool start) {
+    if (start) {
+        if (atomic_fetch_add(&audio.video_decoders, 1) == 0 && jdsp_active())
+            LOG("[jdsp] video started; complete guest movie audio selected\n");
+    } else {
+        unsigned n = atomic_load(&audio.video_decoders);
+        while (n && !atomic_compare_exchange_weak(&audio.video_decoders, &n, n - 1)) {}
+        if (n == 1 && jdsp_active())
+            LOG("[jdsp] video stopped; draining movie audio before direct playback\n");
+    }
+}
+
+// A shadow stream owns this hold from the first movie descriptor until its
+// SDL tail has drained (or that stream is closed). Never unmute the direct
+// stream merely because the decoder has stopped.
+void jdsp_movie_hold(bool start) {
+    if (start) atomic_fetch_add(&audio.movie_outputs, 1);
+    else atomic_fetch_sub(&audio.movie_outputs, 1);
+}
+
+uint64_t jdsp_delivered(void) { return atomic_load(&audio.delivered); }
+
+void jdsp_movie_meter(const short *s, unsigned frames, unsigned channels, bool queued) {
+    if (!measure) return;
+    if (!queued || !s || !channels || channels > 6) {
+        ++movie_pcm_errors;
+        return;
+    }
+    movie_pcm_frames += frames;
+    for (unsigned i = 0; i < frames; ++i) {
+        unsigned maximum = 0;
+        for (unsigned j = 0; j < channels; ++j) {
+            int x = *s++;
+            unsigned v = x < 0 ? (unsigned)-x : (unsigned)x;
+            if (v > maximum) maximum = v;
+        }
+        if (maximum) ++movie_nonzero_frames;
+        if (maximum > atomic_load(&movie_peak)) atomic_store(&movie_peak, maximum);
+    }
+}
+
 static void jdsp_stats(void) {
     if (!measure)
         return;
     LOG("[jdsp] late device events %u, extra movie callbacks %u, stereo nonzero rear frames %u\n", late, movie_ticks,
         stereo_rear);
+    LOG("[jdsp] movie PCM queued %llu nonzero %llu peak %u errors %u muted direct frames %llu\n",
+        (unsigned long long)atomic_load(&movie_pcm_frames),
+        (unsigned long long)atomic_load(&movie_nonzero_frames), movie_peak, movie_pcm_errors,
+        (unsigned long long)atomic_load(&movie_muted_frames));
     report_timing("fill", &filling, 1);
     report_timing("request to release", &release, 1);
     report_timing("request to first frame clock model", &modeled, 10);
@@ -99,7 +156,11 @@ static void jdsp_stats(void) {
         peaks[4], peaks[5], blocks, misses);
 }
 
-uint32_t rt_jdsp_low(void) { return audio.low; }
+// This historical guest ABI controls the DMA/scene schedule, not the
+// user's buffering preference. Both HQ modes use the validated single-tick
+// schedule. The allocation remains fixed until reboot even after fallback.
+uint32_t rt_jdsp_low(void) { return audio.paced; }
+bool jdsp_low_latency(void) { return audio.low; }
 bool jdsp_stock_low(void) { return audio.stock_low; }
 bool jdsp_active(void) { return atomic_load(&audio.active); }
 int jdsp_channels(void) { return jdsp_active() ? (audio.stereo_mode ? 2 : 6) : 0; }
@@ -112,7 +173,7 @@ static HANDLE wake, done;
 static DWORD boot_thread;
 static void prioritize(void) {
     static _Thread_local bool raised;
-    if (raised || !audio.low || GetCurrentThreadId() == boot_thread)
+    if (raised || !audio.paced || GetCurrentThreadId() == boot_thread)
         return;
     int prior = GetThreadPriority(GetCurrentThread());
     if (prior >= THREAD_PRIORITY_LOWEST && prior < THREAD_PRIORITY_HIGHEST)
@@ -156,16 +217,20 @@ uint32_t rt_jdsp_wait(uint64_t running) {
 }
 uint32_t rt_jdsp_rearm(void) { return audio.owns && jdsp_active(); }
 
+static uint64_t reserve_frames(void) { return audio.low ? 0 : 2ull * audio.period; }
+static uint64_t startup_frames(void) { return audio.low ? 120 : audio.period + reserve_frames(); }
+
 static unsigned fill(float *dst, unsigned n, unsigned channels, uint64_t position) {
     uint64_t started = measure ? SDL_GetTicksNS() : 0;
     memset(dst, 0, n * channels * sizeof(float));
     uint64_t read = atomic_load(&audio.read);
     if (!jdsp_active())
         return 0;
-    if (audio.low || atomic_load(&audio.written) < read + n) {
-        if (audio.low)
-            atomic_store(&audio.demand, read + n);
-        SetEvent(wake);
+    // Publish the next device request in both modes, even if the ring
+    // already has enough frames. Reserve changes lead, not the guest clock.
+    atomic_store(&audio.demand, read + n + reserve_frames());
+    SetEvent(wake);
+    if (atomic_load(&audio.written) < read + n) {
         uint64_t start = SDL_GetTicksNS();
         while (atomic_load(&audio.written) < read + n && jdsp_active()) {
             uint64_t budget = (uint64_t)audio.period * 1000000 / 60; // 80% of a 48 kHz period
@@ -180,7 +245,9 @@ static unsigned fill(float *dst, unsigned n, unsigned channels, uint64_t positio
         return 0;
     }
     extern bool skip_running(void);
-    float gain = (atomic_load(&audio.movie) || skip_running()) ? 0 : audio.gain * g_settings.volume / 32768.f;
+    bool movie = jdsp_movie_source() || atomic_load(&audio.movie_outputs) != 0;
+    float gain = (movie || skip_running()) ? 0 : audio.gain * g_settings.volume / 32768.f;
+    if (measure && movie) movie_muted_frames += n;
     for (unsigned i = 0; i < n; ++i) {
         const float *s = audio.samples[(read + i) % CAP];
         dst[0] = s[0] * gain;
@@ -209,21 +276,19 @@ static unsigned fill(float *dst, unsigned n, unsigned channels, uint64_t positio
             ++misses;
     }
     atomic_store(&audio.read, read + n);
-    if (!audio.low) {
-        // Keep two periods ready. Clock the original seven-subframe batches
-        // from the same endpoint to avoid long-term drift.
-        atomic_store(&audio.demand, read + n + 2 * audio.period);
-        SetEvent(wake);
-    }
     atomic_fetch_add(&audio.delivered, n);
     return n;
 }
 
 // Never release a partial guest descriptor. A shortage of shadow data
 // cannot shorten the device request, including the first 0/128/448 frames.
-bool jdsp_shadow(uint64_t end, volatile bool *quit) {
+JdspRoute jdsp_shadow(uint64_t end, volatile bool *quit) {
     uint64_t start = SDL_GetTicks();
-    while (jdsp_active() && !*quit && end > atomic_load(&audio.delivered)) {
+    while (jdsp_active() && !*quit) {
+        // A movie descriptor must be sent to SDL, not discarded or held
+        // until the independent direct device has delivered its shadow.
+        if (jdsp_movie_source()) return JDSP_ROUTE_MOVIE;
+        if (end <= jdsp_delivered()) return JDSP_ROUTE_DIRECT;
         if (SDL_GetTicks() - start > 500) {
             atomic_store(&audio.active, false);
             SetEvent(wake);
@@ -232,7 +297,7 @@ bool jdsp_shadow(uint64_t end, volatile bool *quit) {
         }
         SDL_Delay(1);
     }
-    return jdsp_active() && !atomic_load(&audio.movie);
+    return JDSP_ROUTE_STOCK;
 }
 
 static void jdsp_stop(void) {
@@ -298,11 +363,14 @@ void jdsp_boot(const char *exefs) {
     audio.stereo_mode = spec[1] == 2 || g_settings.speakers == SPEAKERS_STEREO;
     audio.gain = getenv("LARECOMP_AUDIO_GAIN") ? (float)atof(getenv("LARECOMP_AUDIO_GAIN")) : 1.f;
     audio.low = g_settings.low_latency_audio;
+    audio.paced = true;
     boot_thread = GetCurrentThreadId();
     audio.period = spec[0];
-    atomic_store(&audio.demand, audio.low ? 120 : 2 * audio.period);
+    atomic_store(&audio.demand, startup_frames());
     atomic_store(&audio.active, true);
     LOG("[jdsp] JDSP48 HQ, low latency %d, mix %d, endpoint %u\n", audio.low, audio.stereo_mode ? 2 : 4, spec[1]);
+    LOG("[jdsp] audio fix 1: single-tick clock, reserve %llu frames, decoder-owned movie route\n",
+        (unsigned long long)reserve_frames());
 }
 #else
 void jdsp_boot(const char *exefs) {
@@ -313,7 +381,7 @@ void jdsp_boot(const char *exefs) {
 void jdsp_report(void) {}
 uint32_t rt_jdsp_wait(uint64_t running) { return 0; }
 uint32_t rt_jdsp_rearm(void) { return 0; }
-bool jdsp_shadow(uint64_t end, volatile bool *quit) { return false; }
+JdspRoute jdsp_shadow(uint64_t end, volatile bool *quit) { return JDSP_ROUTE_STOCK; }
 #endif
 
 // The two decoder exits precede Nintendo's filter, envelope and effect sends.
@@ -342,12 +410,14 @@ static void voice(Cpu *c, bool pcm) {
 void rt_jdsp_tick(Cpu *c, uint32_t op) {
     if (!jdsp_active())
         return;
-    // THP has an extra source in the guest output callback. Keep the
-    // pipeline clocked and select the complete guest mix while it is active.
+    // THP may alternate active and idle branches within a device block.
+    // Keep its route alive for two periods after the last active callback;
+    // WebM also has an explicit, independently tracked decoder lifetime.
     if (op >= 4) {
-        if (measure && op == 4)
-            ++movie_ticks;
-        atomic_store(&audio.movie, op == 4);
+        if (op == 4) {
+            if (measure) ++movie_ticks;
+            atomic_store(&audio.movie_until, atomic_load(&audio.written) + 2ull * audio.period + 120);
+        }
         return;
     }
 #ifdef _WIN32
@@ -366,7 +436,9 @@ void rt_jdsp_tick(Cpu *c, uint32_t op) {
         ++audio.rear;
     if (end + 120 - atomic_load(&audio.read) > CAP) {
         atomic_store(&audio.active, false);
-        LOG("[jdsp] overflow, reverting to AudioOut\n");
+        LOG("[jdsp] overflow, reverting to AudioOut (written %llu read %llu demand %llu)\n",
+            (unsigned long long)end, (unsigned long long)atomic_load(&audio.read),
+            (unsigned long long)atomic_load(&audio.demand));
         return;
     }
     // Post-master S16. A null surround sink skips construction of the
@@ -403,7 +475,7 @@ void rt_jdsp_tick(Cpu *c, uint32_t op) {
 #ifdef _WIN32
     SetEvent(wake);
     SetEvent(done);
-    unsigned start = audio.low ? 120 : 2 * audio.period;
+    uint64_t start = startup_frames();
     if (end < start && end + 120 >= start)
         jdsp_start();
 #endif

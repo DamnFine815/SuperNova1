@@ -16,6 +16,8 @@ int main(void) {
     audio.active = true;
     audio.gain = 1;
     audio.low = true;
+    audio.paced = true;
+    audio.period = 480;
     float dst[2048 * 6];
     unsigned sizes[] = {480, 480, 480, 64, 96, 128, 160, 441, 512, 1024};
     unsigned available[] = {0, 128, 448};
@@ -39,17 +41,62 @@ int main(void) {
         }
         if (j < 3) {
             volatile bool quit = false;
-            assert(jdsp_shadow(cursor + available[j], &quit));
+            assert(jdsp_shadow(cursor + available[j], &quit) == JDSP_ROUTE_DIRECT);
         }
         cursor += n;
         assert(audio.read == cursor && audio.delivered == cursor && !audio.gaps);
     }
+    // Decoder lifecycle, not an idle THP branch, controls the movie route.
+    volatile bool quit = false;
+    jdsp_movie_video(true);
+    jdsp_movie_video(true);
+    assert(jdsp_shadow(cursor + CAP, &quit) == JDSP_ROUTE_MOVIE);
+    jdsp_movie_video(false);
+    assert(jdsp_movie_source());
+    jdsp_movie_hold(true);
+    jdsp_movie_video(false);
+    assert(!jdsp_movie_source());
+    while (audio.written < cursor + 480) audio.written += 120;
+    assert(fill(dst, 480, 6, cursor) == 480);
+    for (int i = 0; i < 480 * 6; i++) assert(!dst[i]);
+    cursor += 480;
+    jdsp_movie_hold(false);
     audio.active = false;
     assert(!fill(dst, 480, 6, cursor));
     for (int i = 0; i < 480 * 6; i++)
         assert(!dst[i]);
     assert(audio.read == cursor);
+    // Same producer ABI, independent reserve. No need for the seven-tick
+    // guest path in Standard. The hardware request is still its real size.
+    memset(&audio, 0, sizeof audio);
+    audio.active = true;
+    audio.paced = true;
+    audio.low = false;
+    audio.period = 480;
+    audio.gain = 1;
+    g_settings.volume = 1;
+    assert(rt_jdsp_low() && !jdsp_low_latency());
+    assert(startup_frames() == 1440 && reserve_frames() == 960);
+    for (unsigned j = 0; j < 1000; j++) {
+        unsigned n = sizes[j % 10];
+        uint64_t before = audio.read;
+        while (audio.written < before + n + reserve_frames()) {
+            uint64_t w = audio.written;
+            for (int i = 0; i < 120; i++)
+                for (int k = 0; k < 4; k++) audio.samples[(w + i) % CAP][k] = (float)(k + 1);
+            audio.written += 120;
+        }
+        assert(fill(dst, n, 6, before) == n);
+        assert(audio.demand == before + n + 960 && audio.read == before + n);
+        assert(audio.written - audio.read >= 960 && audio.written - audio.read < 1080);
+        for (unsigned i = 0; i < n; i++) {
+            assert(dst[i*6] == 1.f/32768.f && dst[i*6+1] == 2.f/32768.f);
+            assert(!dst[i*6+2] && !dst[i*6+3]);
+            assert(dst[i*6+4] == 3.f/32768.f && dst[i*6+5] == 4.f/32768.f);
+        }
+    }
+    assert(!audio.gaps);
     CloseHandle(wake);
     CloseHandle(done);
-    puts("PASS: direct fill, partial shadow, gain, channel order, ring wrap, variable requests, disabled output");
+    puts("PASS: both HQ modes, variable requests, independent reserve, gain, channel order, partial shadow, movie lifetime/tail, disabled output");
 }
